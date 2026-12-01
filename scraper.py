@@ -8,147 +8,156 @@ import requests
 from bs4 import BeautifulSoup
 
 BASE = "https://www.chavesnamao.com.br"
-URL = BASE + "/casas-a-venda/sc-joinville/"
+URL = BASE + "/casas-a-venda/sc-joinville/?pg="
+ARQUIVO = "imoveis.csv"
+LIMITE = 2500
 
-arquivo = "imoveis.csv"
-limite = 2500
-
-campos = [
+CAMPOS = [
     "preco", "area_util", "area_total", "quartos",
     "suites", "banheiros", "garagens", "bairro", "link"
 ]
 
-links_salvos = []
-total = 0
+headers = {"User-Agent": "Mozilla/5.0"}
+links_salvos = set()
 
-# Verificar imóveis que já estão no CSV
 try:
-    with open(arquivo, "r", encoding="utf-8") as f:
-        leitor = csv.DictReader(f)
-
-        for imovel in leitor:
-            link = imovel["link"]
-
-            if link not in links_salvos:
-                links_salvos.append(link)
-
-            try:
-                if (
-                    float(imovel["preco"]) >= 10000
-                    and float(imovel["area_util"]) > 0
-                    and float(imovel["area_total"]) > 0
-                    and imovel["bairro"]
-                ):
-                    total += 1
-            except ValueError:
-                continue
-
+    with open(ARQUIVO, encoding="utf-8") as arquivo:
+        links_salvos = {
+            linha["link"] for linha in csv.DictReader(arquivo)
+        }
 except FileNotFoundError:
     pass
 
-print("Imóveis válidos já salvos:", total)
 
-# Abrir CSV para adicionar novos imóveis
-with open(arquivo, "a", newline="", encoding="utf-8") as f:
-    escritor = csv.DictWriter(f, fieldnames=campos)
+def buscar(padrao, texto):
+    resultado = re.search(padrao, texto)
 
-    if total == 0 and not links_salvos:
+    if resultado:
+        return resultado.group(1)
+
+    return ""
+
+
+def extrair(html, link):
+    preco = buscar(r'\\"rawPrice\\":(\d+)', html)
+
+    area = buscar(r'\\"area\\":\{([^{}]*)\}', html)
+    area_util = buscar(r'\\"useful\\":\\"?(\d+)', area)
+    area_total = buscar(r'\\"total\\":\\"?(\d+)', area)
+
+    quartos = buscar(r'\\"bedrooms\\":\{[^{}]*\\"count\\":(null|\d+)', html)
+    suites = buscar(r'\\"suites\\":\{[^{}]*\\"count\\":(null|\d+)', html)
+    banheiros = buscar(r'\\"bathrooms\\":\{[^{}]*\\"count\\":(null|\d+)', html)
+    garagens = buscar(r'\\"garages\\":\{[^{}]*\\"count\\":(null|\d+)', html)
+
+    bairro = buscar(
+        r'\\"neighborhood\\":\{\\"id\\":\d+,\\"name\\":\\"([^"\\]+)',
+        html
+    )
+
+    valores = [quartos, suites, banheiros, garagens]
+    valores = ["" if v == "null" else v for v in valores]
+
+    if not preco or not (50000 <= int(preco) <= 30000000):
+        return None
+
+    areas = [area_util, area_total]
+
+    for valor in areas:
+        if valor:
+            numero = int(valor)
+
+            if numero < 20 or numero > 3000:
+                return None
+
+    if not area_util and not area_total:
+        return None
+
+    if not bairro:
+        return None
+
+    limites = [20, 15, 20, 30]
+
+    for valor, limite in zip(valores, limites):
+        if valor and int(valor) > limite:
+            return None
+
+    return {
+        "preco": preco,
+        "area_util": area_util,
+        "area_total": area_total,
+        "quartos": valores[0],
+        "suites": valores[1],
+        "banheiros": valores[2],
+        "garagens": valores[3],
+        "bairro": bairro,
+        "link": link
+    }
+
+
+with open(ARQUIVO, "a", newline="", encoding="utf-8") as arquivo:
+    escritor = csv.DictWriter(arquivo, fieldnames=CAMPOS)
+
+    if arquivo.tell() == 0:
         escritor.writeheader()
 
+    total = len(links_salvos)
     pagina = 1
-    pagina_anterior = []
 
-    while total < limite:
+    while total < LIMITE:
+        print(f"Página {pagina} | Imóveis salvos: {total}")
 
         resposta = requests.get(
-            URL,
-            params={"pg": pagina},
-            headers={"User-Agent": "Mozilla/5.0"},
+            URL + str(pagina),
+            headers=headers,
             timeout=20
         )
+        resposta.raise_for_status()
 
         soup = BeautifulSoup(resposta.text, "html.parser")
+        links = set()
 
-        links = []
+        for a in soup.find_all("a", href=True):
+            href = a["href"]
 
-        # Encontrar os links dos anúncios
-        for anuncio in soup.select('a[href*="/imovel/"]'):
-            link = urljoin(BASE, anuncio["href"].split("?")[0])
+            if "/imovel/casa-a-venda" in href:
+                links.add(urljoin(BASE, href))
 
-            if link not in links:
-                links.append(link)
-
-        if not links or links == pagina_anterior:
+        if not links:
+            print("Nenhum anúncio encontrado. Finalizando.")
             break
 
-        pagina_anterior = links.copy()
+        novos = links - links_salvos
 
-        print("Página:", pagina, "| Anúncios:", len(links))
-
-        for link in links:
-
-            if total >= limite:
+        for link in novos:
+            if total >= LIMITE:
                 break
 
-            if link in links_salvos:
-                continue
-
-            links_salvos.append(link)
-
             try:
-                resposta = requests.get(
+                pagina_imovel = requests.get(
                     link,
-                    headers={"User-Agent": "Mozilla/5.0"},
+                    headers=headers,
                     timeout=20
                 )
+                pagina_imovel.raise_for_status()
 
-                html = resposta.text
+                imovel = extrair(pagina_imovel.text, link)
 
-                padroes = {
-                    "preco": r'\\"rawPrice\\":(\d+)',
-                    "area_total": r'\\"area\\":\{\\"total\\":\\"(\d+)\\"',
-                    "area_util": r'\\"area\\":\{.*?\\"useful\\":\\"(\d+)\\"',
-                    "quartos": r'\\"bedrooms\\":(\d+)',
-                    "suites": r'\\"suites\\":(\d+)',
-                    "banheiros": r'\\"bathrooms\\":(\d+)',
-                    "garagens": r'\\"parkingSpaces\\":(\d+)',
-                    "bairro": r'\\"location\\":\{.*?\\"neighborhood\\":\{\\"id\\":\d+,\\"name\\":\\"([^"\\]+)'
-                }
+                if imovel:
+                    escritor.writerow(imovel)
+                    arquivo.flush()
 
-                dados = {}
+                    links_salvos.add(link)
+                    total += 1
 
-                for campo, padrao in padroes.items():
-                    resultado = re.search(padrao, html)
+                    if total % 20 == 0:
+                        print(f"Imóveis válidos: {total}")
 
-                    if resultado:
-                        dados[campo] = resultado.group(1)
-                    else:
-                        dados[campo] = ""
-
-                dados["link"] = link
-
-                # Verificar se os dados são válidos
-                if (
-                    not dados["preco"]
-                    or int(dados["preco"]) < 10000
-                    or not dados["area_util"]
-                    or not dados["area_total"]
-                    or not dados["bairro"]
-                ):
-                    continue
-
-                escritor.writerow(dados)
-                f.flush()
-
-                total += 1
-
-            except (requests.RequestException, ValueError):
+            except requests.RequestException:
                 continue
 
-            time.sleep(0.4)
+            time.sleep(0.3)
 
         pagina += 1
-        time.sleep(1)
 
-print("\nColeta finalizada!")
-print("Total de imóveis válidos:", total)
+print(f"\nColeta finalizada. Total válido: {total}")
